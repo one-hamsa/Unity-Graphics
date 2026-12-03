@@ -25,6 +25,11 @@ namespace UnityEngine.Rendering.Universal
         /// </summary>
         public const string k_ShaderTagName = "UniversalPipeline";
 
+#if UNITY_EDITOR
+        /// <summary>Filters the editor camera list before per-frame camera state is calculated.</summary>
+        public static event Action<List<Camera>> filterEditorCameras;
+#endif
+
         // Cache camera data to avoid per-frame allocations.
         internal static class CameraMetadataCache
         {
@@ -441,6 +446,9 @@ namespace UnityEngine.Rendering.Universal
         /// <inheritdoc/>
         protected override void Render(ScriptableRenderContext renderContext, List<Camera> cameras)
         {
+#if UNITY_EDITOR
+            filterEditorCameras?.Invoke(cameras);
+#endif
             SetHDRState(cameras);
 
             int cameraCount = cameras.Count;
