@@ -1,8 +1,82 @@
+using System.Collections.Generic;
 #if ENABLE_VR && ENABLE_XR_MODULE
 using System;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
+#endif
 
+namespace UnityEngine.Rendering.Universal
+{
+    /// <summary>
+    /// UNDERDOGS: renderer draws that a render feature issues with an override material in place of the renderers'
+    /// own materials (outlines, silhouettes). XRDepthMotionPass draws them once more with the override material's
+    /// XRMotionVectors pass, so that geometry gets the renderers' motion in AppSpaceWarp frames.
+    /// Add entries from RecordRenderGraph with <c>frameData.GetOrCreate&lt;XRMotionVectorOverrideDraws&gt;()</c>;
+    /// they apply to the current camera only.
+    /// </summary>
+    public class XRMotionVectorOverrideDraws : ContextItem
+    {
+        public struct Draw
+        {
+            // Shader tags that select the renderers, the same as the feature's own draw
+            public List<ShaderTagId> shaderTagIds;
+            public Material material;
+            public uint renderingLayerMask;
+        }
+
+        // Name of the XR motion vector pass, the same as XRDepthMotionPass.k_MotionOnlyShaderTagIdName
+        public const string k_MotionVectorPassName = "XRMotionVectors";
+
+        public readonly List<Draw> draws = new(8);
+
+        public void Add(List<ShaderTagId> shaderTagIds, Material material, uint renderingLayerMask)
+        {
+            draws.Add(new Draw { shaderTagIds = shaderTagIds, material = material, renderingLayerMask = renderingLayerMask });
+        }
+
+        /// <summary>
+        /// Renderer list of <c>draws[index]</c> drawn with its material's XRMotionVectors pass.
+        /// Logs an error and returns false when the material has no such pass.
+        /// </summary>
+        /// <param name="drawAllObjects">FilteringSettings.forceAllMotionVectorObjects: also draw renderers that did not move.</param>
+        public bool TryGetRendererListParams(int index, CullingResults cullResults, Camera camera, bool drawAllObjects, out RendererListParams rendererListParams)
+        {
+            var draw = draws[index];
+            int passIndex = draw.material.FindPass(k_MotionVectorPassName);
+            if (passIndex < 0)
+            {
+                Debug.LogError($"XRMotionVectorOverrideDraws: override material '{draw.material.name}' (shader '{draw.material.shader.name}') has no {k_MotionVectorPassName} pass. Its geometry keeps camera motion in AppSpaceWarp frames.");
+                rendererListParams = default;
+                return false;
+            }
+
+            var sortingSettings = new SortingSettings(camera) { criteria = SortingCriteria.CommonOpaque };
+            var drawingSettings = new DrawingSettings(draw.shaderTagIds[0], sortingSettings)
+            {
+                perObjectData = PerObjectData.MotionVectors,
+                enableDynamicBatching = false,
+                enableInstancing = true,
+                overrideMaterial = draw.material,
+                overrideMaterialPassIndex = passIndex,
+            };
+            for (int i = 1; i < draw.shaderTagIds.Count; i++)
+                drawingSettings.SetShaderPassName(i, draw.shaderTagIds[i]);
+
+            var filteringSettings = new FilteringSettings(RenderQueueRange.all, camera.cullingMask, draw.renderingLayerMask);
+            filteringSettings.forceAllMotionVectorObjects = drawAllObjects;
+
+            rendererListParams = new RendererListParams(cullResults, drawingSettings, filteringSettings);
+            return true;
+        }
+
+        public override void Reset()
+        {
+            draws.Clear();
+        }
+    }
+}
+
+#if ENABLE_VR && ENABLE_XR_MODULE
 namespace UnityEngine.Rendering.Universal
 {
     /// <summary>
@@ -94,6 +168,8 @@ namespace UnityEngine.Rendering.Universal
         private class PassData
         {
             internal RendererListHandle objMotionRendererList;
+            // UNDERDOGS: XRMotionVectorOverrideDraws of the camera
+            internal readonly List<RendererListHandle> overrideMotionRendererLists = new(8);
             internal Matrix4x4[] previousViewProjectionStereo = new Matrix4x4[k_XRViewCountPerPass];
             internal Matrix4x4[] viewProjectionStereo = new Matrix4x4[k_XRViewCountPerPass];
             internal Material xrMotionVector;
@@ -146,6 +222,21 @@ namespace UnityEngine.Rendering.Universal
             var renderStateBlock = new RenderStateBlock(RenderStateMask.Nothing);
 
             RenderingUtils.CreateRendererListWithRenderStateBlock(renderGraph, ref cullResults, objectMotionDrawingSettings, filteringSettings, renderStateBlock, ref passData.objMotionRendererList);
+        }
+
+        // UNDERDOGS: one renderer list per XRMotionVectorOverrideDraws entry. Same idle-object filter as the object list.
+        private static void InitOverrideMotionRendererLists(PassData passData, XRMotionVectorOverrideDraws overrideDraws, ref CullingResults cullResults, RenderGraph renderGraph, IRasterRenderGraphBuilder builder, Camera camera, bool drawAllObjects)
+        {
+            for (int i = 0; i < overrideDraws.draws.Count; i++)
+            {
+                // The method logs a material without the pass
+                if (!overrideDraws.TryGetRendererListParams(i, cullResults, camera, drawAllObjects, out var rendererListParams))
+                    continue;
+
+                var rendererList = renderGraph.CreateRendererList(rendererListParams);
+                builder.UseRendererList(rendererList);
+                passData.overrideMotionRendererLists.Add(rendererList);
+            }
         }
 
         /// <summary>
@@ -317,6 +408,11 @@ namespace UnityEngine.Rendering.Universal
                 InitObjectMotionRendererLists(ref passData, ref renderingData.cullResults, renderGraph, cameraData.camera, drawAllObjects);
                 builder.UseRendererList(passData.objMotionRendererList);
 
+                passData.overrideMotionRendererLists.Clear();
+                // Legitimate filter: no render feature added override draws for this camera
+                if (frameData.Contains<XRMotionVectorOverrideDraws>())
+                    InitOverrideMotionRendererLists(passData, frameData.Get<XRMotionVectorOverrideDraws>(), ref renderingData.cullResults, renderGraph, builder, cameraData.camera, drawAllObjects);
+
                 // Allow setting up global matrix array
                 builder.AllowGlobalStateModification(true);
                 // Setup rest of the passData
@@ -382,6 +478,8 @@ namespace UnityEngine.Rendering.Universal
 
             // Object Motion, fill stencil for mv filled pixels.
             cmd.DrawRendererList(data.objMotionRendererList);
+            for (int i = 0; i < data.overrideMotionRendererLists.Count; i++)
+                cmd.DrawRendererList(data.overrideMotionRendererLists[i]);
 
             // Fill mv texture with camera motion for pixels that don't have mv stencil bit.
             if (!data.hasValidXRDepth && data.drawCameraMotionFill)
